@@ -541,9 +541,17 @@ class MinerEvaluationCache:
 
         bt.logging.debug(f'Cached successful evaluation for UID {evaluation.uid}')
 
-    def get(self, uid: int, hotkey: str, github_id: str) -> Optional['MinerEvaluation']:
+    def get(self, uid: int, hotkey: str, github_id: str, hotkey_only: bool = False) -> Optional['MinerEvaluation']:
         """
         Retrieve a cached evaluation if identity matches.
+
+        Args:
+            uid: Miner UID
+            hotkey: Current hotkey
+            github_id: Current github_id
+            hotkey_only: If True, match by hotkey only. Used when GitHub API is down
+                and we couldn't determine the github_id. Avoids invalidating valid
+                cache entries due to transient API failures.
 
         Returns:
             Cached MinerEvaluation if found and identity matches, None otherwise
@@ -552,6 +560,14 @@ class MinerEvaluationCache:
 
         if cached is None:
             return None
+
+        if hotkey_only:
+            # When GitHub API is down, we can't verify github_id.
+            # Match by hotkey only to avoid invalidating valid cache entries.
+            if cached.hotkey != hotkey:
+                return None
+            bt.logging.debug(f'Cache hit for UID {uid} (hotkey-only match, cached at {cached.cached_at.isoformat()})')
+            return deepcopy(cached.evaluation)
 
         if cached.hotkey != hotkey or cached.github_id != github_id:
             bt.logging.debug(

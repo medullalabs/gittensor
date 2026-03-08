@@ -2,14 +2,14 @@
 # Copyright © 2025 Entrius
 
 # Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
-# documentation files (the “Software”), to deal in the Software without restriction, including without limitation
+# documentation files (the "Software"), to deal in the Software without restriction, including without limitation
 # the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
 # and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
 # The above copyright notice and this permission notice shall be included in all copies or substantial portions of
 # the Software.
 
-# THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
 # THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
 # THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
@@ -29,6 +29,13 @@ from gittensor.validator.forward import forward
 from gittensor.validator.utils.config import STORE_DB_RESULTS, WANDB_PROJECT, WANDB_VALIDATOR_NAME
 from gittensor.validator.utils.storage import DatabaseStorage
 from neurons.base.validator import BaseValidatorNeuron
+
+# Patterns indicating transient GitHub API failures (not permanent miner issues).
+# These occur when GitHub is unreachable/overloaded, not when a miner has an invalid PAT.
+_TRANSIENT_FAILURE_PATTERNS = [
+    "No Github id found for miner",
+    "Could not determine Github account age",
+]
 
 
 class Validator(BaseValidatorNeuron):
@@ -148,6 +155,11 @@ class Validator(BaseValidatorNeuron):
         """
         Handle evaluation cache: store successful evals, fallback to cache for GitHub failures.
 
+        Includes circuit breaker for transient GitHub API failures: when GitHub is unreachable,
+        miners with valid PATs would normally get failed_reason set and be skipped entirely.
+        This method detects transient failures and falls back to cached evaluations instead,
+        preventing the validator from setting distorted weights when GitHub is temporarily down.
+
         Mutates the passed dict, replacing failed evaluations with cached ones if available.
 
         Returns:
@@ -156,9 +168,51 @@ class Validator(BaseValidatorNeuron):
         """
         cached_uids: Set[int] = set()
 
+        # Circuit breaker: count transient GitHub API failures for logging
+        transient_count = 0
+        evaluable_count = 0
         for uid, miner_eval in miner_evaluations.items():
-            # Skip miners that failed validation (invalid PAT, etc.)
+            if miner_eval.failed_reason and any(
+                p in miner_eval.failed_reason for p in ("No Github PAT provided", "No response provided", "SPECIAL CASE")
+            ):
+                continue  # Not evaluable (no PAT, no response, recycle UID)
+            evaluable_count += 1
+            if miner_eval.failed_reason and any(
+                p in miner_eval.failed_reason for p in _TRANSIENT_FAILURE_PATTERNS
+            ):
+                transient_count += 1
+
+        if transient_count > 0:
+            bt.logging.warning(
+                f'GitHub API circuit breaker: {transient_count}/{evaluable_count} miners had transient '
+                f'GitHub API failures. Activating cache fallback for affected miners.'
+            )
+
+        for uid, miner_eval in miner_evaluations.items():
+            # Handle miners that failed validation
             if miner_eval.failed_reason is not None:
+                # Check for transient GitHub API failures — these should use cache
+                is_transient = any(p in miner_eval.failed_reason for p in _TRANSIENT_FAILURE_PATTERNS)
+
+                if is_transient and miner_eval.hotkey:
+                    # Try cache fallback using hotkey-only matching.
+                    # We use hotkey_only=True because github_id is '0' (unknown) when
+                    # GitHub API failed — normal matching would invalidate the cache entry.
+                    cached_eval = self.evaluation_cache.get(
+                        uid, miner_eval.hotkey, miner_eval.github_id or '0', hotkey_only=True
+                    )
+                    if cached_eval is not None:
+                        bt.logging.info(
+                            f'UID {uid}: GitHub API failure (transient), using cached evaluation '
+                            f'(merged={cached_eval.total_merged_prs}, open={cached_eval.total_open_prs}, '
+                            f'closed={cached_eval.total_closed_prs})'
+                        )
+                        miner_evaluations[uid] = cached_eval
+                        cached_uids.add(uid)
+                    else:
+                        bt.logging.warning(
+                            f'UID {uid}: GitHub API failure but no cached evaluation available'
+                        )
                 continue
 
             # Successful evaluation with PRs - store to cache
